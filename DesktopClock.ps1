@@ -598,26 +598,23 @@ public static class DesktopClockNative
         }
     }
 
-    // Chooses the monitor to use. The preferred monitor is matched by
-    // name and rectangle, then rectangle (renumbered), then name
-    // (rearranged). Otherwise the primary monitor is used temporarily and
-    // the preference is kept, so the widget returns when it reappears.
+    // Match the preferred device even when its screen position changes.
+    // A different device at its old position is only a temporary fallback,
+    // like the primary monitor, so reconnecting restores the preference.
     public static bool Resolve() {
         MONITORINFOEX[] all = Monitors();
         int pick = -1;
         int i;
 
-        if (HasPreferredRect) {
-            for (i = 0; i < all.Length && pick < 0; i++)
-                if (all[i].Device == PreferredDevice &&
-                    SameRect(all[i].Monitor, PreferredRect)) pick = i;
-            for (i = 0; i < all.Length && pick < 0; i++)
-                if (SameRect(all[i].Monitor, PreferredRect)) pick = i;
-        }
         for (i = 0; i < all.Length && pick < 0; i++)
             if (all[i].Device == PreferredDevice) pick = i;
 
         bool preferred = pick >= 0;
+
+        if (HasPreferredRect) {
+            for (i = 0; i < all.Length && pick < 0; i++)
+                if (SameRect(all[i].Monitor, PreferredRect)) pick = i;
+        }
 
         for (i = 0; i < all.Length && pick < 0; i++)
             if ((all[i].Flags & 1) != 0) pick = i;
@@ -1116,7 +1113,7 @@ $script:config = @{
 
 if (Test-Path $script:settingsFile) {
     try {
-        $saved = Get-Content $script:settingsFile -Raw | ConvertFrom-Json
+        $saved = Get-Content $script:settingsFile -Raw -Encoding UTF8 | ConvertFrom-Json
         foreach ($key in @($script:config.Keys)) {
             if ($null -ne $saved.PSObject.Properties[$key]) {
                 $script:config[$key] = $saved.$key
@@ -4115,6 +4112,10 @@ function Set-City($item) {
 
     Set-TemperatureDisplay $null
     Set-WindHumidityDisplay $null $null
+    # Clearing the daily data also invalidates its refresh cooldown. Keep any
+    # request in flight: completion reuses it for this city or fetches this city.
+    $script:dailyRetryCity = $null
+    $script:dailyNextTry = [DateTime]::MinValue
     Set-DailyForecast $null
     $ui.ConditionText.Text = 'Loading' + $script:ch.Ellipsis
     Set-FeelsDisplay ''
@@ -4439,7 +4440,7 @@ function Sync-Monitor([switch]$Force) {
     if (-not $changed -and -not $Force) { return }
 
     [DesktopClockNative]::ClampEnabled = $true
-    Set-WidgetSize $window.Width $window.Height
+    Set-WidgetSize $window.Width $window.Height -PreserveLayout
 
     # Screen unplugged, re-plugged, resized or taskbar moved: same spot,
     # relative to the screen the widget is now on.
@@ -4462,7 +4463,7 @@ function Select-Monitor([string]$device) {
             $bounds.Left, $bounds.Top, $bounds.Right, $bounds.Bottom, $true)
         [void][DesktopClockNative]::Resolve()
 
-        Set-WidgetSize $window.Width $window.Height
+        Set-WidgetSize $window.Width $window.Height -PreserveLayout
         Move-ToSavedPosition   # same relative spot on the chosen screen
         Save-Position
         Update-AutoTheme -AllowScreenSample
@@ -4580,7 +4581,11 @@ function Uninstall-Widget {
 # ============================================================
 
 function Start-UpdateCheck([switch]$Manual) {
-    if ($null -ne $script:updateTask) { return }
+    if ($null -ne $script:updateTask) {
+        if ($Manual) { $script:updateManual = $true }
+        return
+    }
+    if (-not $Manual -and -not $script:config.UpdateChecks) { return }
     $script:updateManual = [bool]$Manual
     try {
         # The public release page redirects to the newest release, e.g.
@@ -4659,6 +4664,7 @@ function Complete-UpdateCheck {
     $task = $script:updateTask
     $script:updateTask = $null
     $manual = $script:updateManual
+    $script:updateManual = $false
 
     try {
         $response = $task.GetAwaiter().GetResult()
@@ -4700,7 +4706,9 @@ function Complete-UpdateCheck {
         }
         Update-UpdateMenus
         Write-Log "Update available: v$latest"
-        Install-Update -Manual:$manual
+        if ($manual -or $script:config.UpdateChecks) {
+            Install-Update -Manual:$manual
+        }
     }
     catch {
         $message = Get-ErrorText $_.Exception
@@ -4738,7 +4746,12 @@ function Update-UpdateMenus {
 # restarts and shows a short "Updated" notification.
 function Install-Update([switch]$Manual) {
     $info = $script:updateInfo
-    if ($null -eq $info -or $null -ne $script:updateDownloadTask) { return }
+    if ($null -eq $info) { return }
+    if ($null -ne $script:updateDownloadTask) {
+        if ($Manual) { $script:downloadManual = $true }
+        return
+    }
+    if (-not $Manual -and -not $script:config.UpdateChecks) { return }
 
     $reason = Get-UpdatePolicy
     if ($null -ne $reason) {
@@ -4765,9 +4778,16 @@ function Complete-UpdateDownload {
     if ($null -eq $script:updateDownloadTask -or -not $script:updateDownloadTask.IsCompleted) { return }
     $task = $script:updateDownloadTask
     $script:updateDownloadTask = $null
+    $manual = $script:downloadManual
+    $script:downloadManual = $false
 
     try {
         $text = $task.GetAwaiter().GetResult()
+        # Always observe the completed task, even when its result is discarded.
+        if (-not $manual -and -not $script:config.UpdateChecks) {
+            Write-Log 'Automatic update discarded because automatic updates are turned off.'
+            return
+        }
 
         # Safety checks before replacing anything: right file, complete, and
         # free of PowerShell syntax errors.
@@ -4795,7 +4815,7 @@ function Complete-UpdateDownload {
     catch {
         $message = Get-ErrorText $_.Exception
         Write-Log "Update failed: $message"
-        if ($script:downloadManual) {
+        if ($manual) {
             [void](Show-AppDialog -Kind Error -Title 'The update was not installed' -Message $message `
                 -Note 'Your current version keeps working. The widget will try again later.')
         }

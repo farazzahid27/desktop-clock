@@ -164,6 +164,16 @@ when the last update succeeded; hover over it for details.
 **Diagnostics → Open settings and log folder**, and include `widget.log` when
 you report the problem in this repository's Issues.
 
+## Development checks
+
+Run the regression checks from the repository folder:
+
+    powershell.exe -NoProfile -File .\tests\Run-RegressionTests.ps1
+
+The checks use Windows PowerShell 5.1 and exercise settings, monitor and layout
+state, weather refreshes, and update controls. They run without starting the
+widget, changing desktop settings, or contacting weather and update services.
+
 ## Credits
 
 Weather data for cities in Finland: Finnish Meteorological Institute (FMI)
